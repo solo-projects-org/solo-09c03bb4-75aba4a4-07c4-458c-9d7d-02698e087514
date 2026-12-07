@@ -133,6 +133,14 @@ tr.locked-row td { background: #f8fafc; }
 
 .diff-pos { color: var(--ok); }
 .diff-neg { color: var(--danger); }
+.diff-zero { color: var(--muted); }
+
+tr.new-row td { background: #f0fdfa; }
+tr.review-row td { background: #fef2f2; font-weight: 600; }
+
+.big { font-size: 18px; color: var(--danger); }
+.result-box p { margin: 6px 0; }
+.result-box code { white-space: normal; word-break: break-all; }
 
 .result-box {
   margin-top: 12px;

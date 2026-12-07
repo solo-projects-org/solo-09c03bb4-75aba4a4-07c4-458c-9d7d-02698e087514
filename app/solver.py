@@ -1,249 +1,276 @@
-"""分时用电对平调整求解器。
+"""新计费程序试行回查：最少无法解释笔数的切分求解器。
 
-数学模型
+背景
+----
+充电站有两种计费口径（金额单位：分；电量单位：Wh；电价单位：分/kWh）：
+
+- 旧程序：逐小时四舍五入到分，再求和
+      old = sum_h round_half_up(price[h] * energy[h] / 1000)
+- 新程序：先合计再四舍五入到分
+      new = round_half_up(sum_h price[h] * energy[h] / 1000)
+
+新程序只可能用在按收款顺序排列的**一个连续段**内（允许整日未启用，即
+空段；允许整日使用，即整段）。段内订单按新程序口径解释，段外按旧程序
+口径解释；某单的实收金额不等于对应口径的应收金额时，该笔**无法解释**。
+
+建模
+----
+对第 i 单（0-based，按收款顺序）定义代价
+
+    d[i] = 0            新口径可解释（实收 == new[i]）
+    d[i] = 1            新口径不可解释
+    base[i] = 1         旧口径不可解释（实收 != old[i]），否则 0
+
+选择连续段 [l, r]（l > r 表示空段）时无法解释的笔数为
+
+    sum_{i<=r 且 i>=l} d[i]  +  sum_{段外} base[i]
+  = sum_all(base) + sum_{[l,r]} (d[i] - base[i])
+
+因此最少无法解释笔数 = 总旧口径差异笔数 + 数组 a[i] = d[i]-base[i] 的
+**最小子段和**（空段和为 0）。最小子段和可用 Kadane 算法在 O(n) 内求得。
+
+必查名单
 --------
-变量 x[o][h] = 调整后订单 o 在小时 h 的用电量（非负整数 Wh）。
-约束：
-  1) sum_h x[o][h] = 订单 o 当前总电量      —— 每单总电量不变
-  2) sum_o x[o][h] = 目标[h]                —— 全站逐小时对平
-  3) 0 <= x[o][h] <= cap[o][h]              —— 各小时用电不超可充上限
-目标：min  sum |x[o][h] - cur[o][h]|        —— 以当前明细为基准的最小改动
+题目要求列出「在所有达到最少笔数的切法下都无法解释」的订单。对每个
+位置 i：
 
-等价变形：令 d+/d- 为每单每小时相对当前明细的增/减量（均非负），则
-|Δ| = d+ + d-，问题化为最小费用流：
+- 若新旧两种口径都解释不了（base=1 且 d=1）：任何切法都无法解释，必查；
+- 若只有旧口径可解释（base=0, d=1）：当且仅当 i 属于**所有**最小代价段
+  （任何最优切法都被迫走新口径）时必查；
+- 若只有新口径可解释（base=1, d=0）：当且仅当 i **不被任何**最小代价段
+  覆盖（任何最优切法都走旧口径）时必查；
+- 若两种口径都能解释：永不必查。
 
-  min  sum(d+ + d-)
-  s.t. sum_h d+[o][h] - sum_h d-[o][h] = 0          （每单总量不变）
-       sum_o d+[o][h] - sum_o d-[o][h] = D[h]       （逐小时对平，D=目标-当前合计）
-       0 <= d+[o][h] <= cap[o][h] - cur[o][h]
-       0 <= d-[o][h] <= cur[o][h]
+在 O(n) 内求出：
 
-注意链式搬移（订单 A 把 H1 的电挪到 H2、订单 B 再把 H2 的挪到 H3）可能
-不可避免，此时每单位调整成本 > 2，故最小值一般大于 2*sum(正差量)，
-必须用最小费用流而非简单最大流求解。
-
-求解分两步：
-  1) 纯 Python Dinic 最大流判定可行性并给出缺口（源->盈余小时->订单->
-     缺口小时->汇，最大流 == 正差量之和 当且仅当存在可行方案）；
-  2) 可行时调用 HiGHS 单纯形解上述 LP。约束矩阵为节点-弧关联矩阵
-     （全单模），右端全为整数，故顶点最优解必为整数；解出后仍做完整
-     校验（总量/对平/上限/整数性），校验不过按失败处理、沿用旧账。
+- coverable[i]：是否存在某个最小段覆盖 i（i 可在某种最优切法下走新口径）；
+- universal[i]：是否所有最小段都覆盖 i（i 在任何最优切法下都走新口径）。
 """
 
-from collections import deque
+from dataclasses import dataclass
 
 HOURS = 24
+_WH_PER_KWH = 1000
 
 
-# ---------------------------------------------------------------------------
-# 第一步：最大流可行性判定（纯 Python，无第三方依赖）
-# ---------------------------------------------------------------------------
+def round_half_up_cent(total_milli: int) -> int:
+    """把 分*1000 精度的整数金额四舍五入（半数向上）到分。
 
-class _Edge:
-    __slots__ = ("to", "rev", "cap")
-
-    def __init__(self, to, rev, cap):
-        self.to = to
-        self.rev = rev
-        self.cap = cap
-
-
-class _Dinic:
-    """Dinic 最大流。网络最深路径为 源->小时->订单->小时->汇，递归增广
-    深度不超过 5，安全。"""
-
-    def __init__(self, n):
-        self.g = [[] for _ in range(n)]
-
-    def add_edge(self, fr, to, cap):
-        fwd = _Edge(to, len(self.g[to]), cap)
-        bwd = _Edge(fr, len(self.g[fr]), 0)
-        self.g[fr].append(fwd)
-        self.g[to].append(bwd)
-        return fwd
-
-    def max_flow(self, s, t):
-        flow = 0
-        n = len(self.g)
-        g = self.g
-        INF = 1 << 62
-        while True:
-            level = [-1] * n
-            level[s] = 0
-            q = deque([s])
-            while q:
-                v = q.popleft()
-                lv = level[v] + 1
-                for e in g[v]:
-                    if e.cap and level[e.to] < 0:
-                        level[e.to] = lv
-                        q.append(e.to)
-            if level[t] < 0:
-                return flow
-            it = [0] * n
-
-            def dfs(v, f):
-                if v == t:
-                    return f
-                gv = g[v]
-                while it[v] < len(gv):
-                    e = gv[it[v]]
-                    if e.cap and level[e.to] == level[v] + 1:
-                        d = dfs(e.to, f if f < e.cap else e.cap)
-                        if d:
-                            e.cap -= d
-                            g[e.to][e.rev].cap += d
-                            return d
-                    it[v] += 1
-                return 0
-
-            while True:
-                pushed = dfs(s, INF)
-                if not pushed:
-                    break
-                flow += pushed
-
-
-def hour_deltas(current, target):
-    """各小时差量 D[h] = 目标[h] - 当前逐小时合计[h]。"""
-    cur_sums = [0] * HOURS
-    for row in current:
-        for h in range(HOURS):
-            cur_sums[h] += row[h]
-    return [target[h] - cur_sums[h] for h in range(HOURS)]
-
-
-def max_transferable(current, caps, target):
-    """返回 (need, achieved)：need 为各小时正差量之和（即必须搬入缺口小时
-    的电量），achieved 为受上限约束下实际最多可搬移的电量。
-    achieved == need 当且仅当存在可行对平方案。"""
-    n_orders = len(current)
-    delta = hour_deltas(current, target)
-    need = sum(d for d in delta if d > 0)
-    if need == 0:
-        return (0, 0)
-
-    SRC, SNK = 0, 1
-    hour_node = [2 + h for h in range(HOURS)]
-    order_node = [2 + HOURS + i for i in range(n_orders)]
-    din = _Dinic(2 + HOURS + n_orders)
-    for h in range(HOURS):
-        if delta[h] < 0:
-            din.add_edge(SRC, hour_node[h], -delta[h])
-        elif delta[h] > 0:
-            din.add_edge(hour_node[h], SNK, delta[h])
-    for i in range(n_orders):
-        o = order_node[i]
-        row_c = current[i]
-        row_cap = caps[i]
-        for h in range(HOURS):
-            if row_c[h] > 0:
-                din.add_edge(hour_node[h], o, row_c[h])       # 可减少量
-            if row_cap[h] > row_c[h]:
-                din.add_edge(o, hour_node[h], row_cap[h] - row_c[h])  # 可增加量
-    return (need, din.max_flow(SRC, SNK))
-
-
-# ---------------------------------------------------------------------------
-# 第二步：最小费用流 LP（HiGHS 单纯形，整数顶点解）
-# ---------------------------------------------------------------------------
-
-def solve_adjustment(current, caps, target):
-    """求最小改动调整方案。
-
-    参数（仅包含参与调整的订单，即未锁定订单）：
-      current: list[list[int]]  每单 24 小时当前用电量 (Wh)
-      caps:    list[list[int]]  每单 24 小时可充上限 (Wh)
-      target:  list[int]        调整目标：新站表扣除锁定订单贡献后的
-                                24 小时剩余量 (Wh)
-
-    返回 (changes, objective, shortfall)：
-      可行时 changes = [(order_pos, hour, old_wh, new_wh), ...]（仅变化的
-      格子，按订单、小时排序），objective = 各单各小时改动量绝对值之和
-      （最小值），shortfall = 0。
-      无解时 changes = None，shortfall = 缺口电量 (Wh)。
-
-    前置条件：sum(target) == 所有参与订单的总电量之和（调用方校验）。
-    求解结果异常（LP 数值问题等）时抛出 RuntimeError，调用方按失败处理。
+    电价（分/kWh）× 电量（Wh）= 分·Wh/kWh = 毫分（1/1000 分），
+    故除以 1000 并对非负数做半数向上：floor(x + 0.5) = (x + 500) // 1000。
+    输入恒为非负整数，无需浮点、无需处理负数银行家舍入。
     """
-    need, achieved = max_transferable(current, caps, target)
-    if achieved < need:
-        return (None, 0, need - achieved)
-    if need == 0:
-        return ([], 0, 0)
+    return (total_milli + 500) // _WH_PER_KWH
 
-    from scipy.optimize import linprog
-    from scipy.sparse import coo_matrix
 
-    n = len(current)
-    # 变量：d+[i][h]（仅 cap>cur 的格子）、d-[i][h]（仅 cur>0 的格子）
-    plus_id, minus_id = {}, {}
-    bounds = []
-    for i in range(n):
-        for h in range(HOURS):
-            slack = caps[i][h] - current[i][h]
-            if slack > 0:
-                plus_id[(i, h)] = len(plus_id)
-                bounds.append((0, slack))
-    n_plus = len(plus_id)
-    for i in range(n):
-        for h in range(HOURS):
-            if current[i][h] > 0:
-                minus_id[(i, h)] = len(minus_id) + n_plus
-                bounds.append((0, current[i][h]))
-    nvars = n_plus + len(minus_id)
-
-    # 等式约束：n 行订单平衡 + 24 行小时平衡
-    rows, cols, data = [], [], []
-    rhs = [0] * (n + HOURS)
-    for (i, h), v in plus_id.items():
-        rows.append(i); cols.append(v); data.append(1.0)        # 订单行
-        rows.append(n + h); cols.append(v); data.append(1.0)    # 小时行
-    for (i, h), v in minus_id.items():
-        rows.append(i); cols.append(v); data.append(-1.0)
-        rows.append(n + h); cols.append(v); data.append(-1.0)
-    delta = hour_deltas(current, target)
+def bill_old(prices, energy):
+    """旧程序口径：逐小时四舍五入到分再求和（单位：分）。"""
+    total = 0
     for h in range(HOURS):
-        rhs[n + h] = float(delta[h])
-    a_eq = coo_matrix(
-        (data, (rows, cols)), shape=(n + HOURS, nvars)
-    ).tocsr()
+        total += round_half_up_cent(prices[h] * energy[h])
+    return total
 
-    res = linprog(
-        [1.0] * nvars, A_eq=a_eq, b_eq=rhs, bounds=bounds, method="highs-ds"
+
+def bill_new(prices, energy):
+    """新程序口径：先合计再四舍五入到分（单位：分）。"""
+    return round_half_up_cent(sum(prices[h] * energy[h] for h in range(HOURS)))
+
+
+@dataclass
+class OrderResult:
+    """单笔订单的复算结果。"""
+
+    pos: int
+    order_id: str
+    received: int          # 实收（分）
+    old_bill: int          # 旧程序应收（分）
+    new_bill: int          # 新程序应收（分）
+    old_explains: bool     # 旧口径能否解释实收
+    new_explains: bool     # 新口径能否解释实收
+    base: int              # 走旧口径时代价（0/1）
+    d: int                 # 走新口径时代价（0/1）
+    old_diff: int          # 实收 - 旧应收（分）
+    new_diff: int          # 实收 - 新应收（分）
+
+
+@dataclass
+class ReconcileResult:
+    """整体复算结果。"""
+
+    orders: list                 # list[OrderResult]，按收款顺序
+    min_unexplained: int         # 最少无法解释笔数
+    baseline_unexplained: int    # 整日未启用新程序时的无法解释笔数
+    chosen_segment: tuple        # (l, r)：一套达到最少笔数的切法（r<l 表示空段）
+    must_review: list            # list[str]：所有最优切法下都无法解释的订单号
+    covered_by_some: list        # list[bool]：位置是否被某个最小代价段覆盖
+    covered_by_all: list         # list[bool]：位置是否被所有最小代价段覆盖
+
+
+def _min_subarray(a):
+    """Kadane：返回 (最小子段和 m, 一套取到 m 的 [l, r])。空段允许，m <= 0。
+
+    cur = min(a[i], cur_prev + a[i])：以 i 结尾的最小段和（延伸或重开），
+    并记录段起点；全程维护见过的最小值。
+    """
+    m = 0
+    best_l, best_r = 0, -1  # 空段
+    cur = 0
+    cur_l = 0
+    for i, v in enumerate(a):
+        if cur + v < v:
+            cur = cur + v           # 延伸当前段更优
+        else:
+            cur = v                 # 从 i 重开一段
+            cur_l = i
+        if cur < m:
+            m = cur
+            best_l, best_r = cur_l, i
+    return m, (best_l, best_r)
+
+
+def _coverage(a, m):
+    """求每个位置被最小段（和为 m）覆盖的情况，整体 O(n)。
+
+    coverable[i]：动态规划求以 i 结尾的最小子段和 end[i] 及其（持平取
+    最早的）段起点 start[i]；每当 end[i] == m，[start[i], i] 就是一个
+    最小段，区间内位置全部标记为可覆盖。
+
+    universal[i]：i 属于所有最小段，当且仅当既不存在完全在 i 左侧、也
+    不存在完全在 i 右侧的最小段。用前缀和 P（P[0]=0，段 [l,r] 和为
+    P[r+1]-P[l]）正反各扫描一次，配对出所有最小段的端点并传播标记。
+    m == 0 时空段本身是最小段，它不覆盖任何位置，故 universal 全为 False。
+    """
+    n = len(a)
+    # --- coverable：标记所有「属于某个最小子段」的位置 ---
+    # end[i] = 以 i 结尾的最小子段和；start[i] 记录取到该和时的段起点
+    # （单元素段或从 end[i-1] 延伸）。end[i]==m 时把 [start[i], i] 内
+    # 所有位置标记为可覆盖。每个位置只可能被从右向左标记一次，整体 O(n)。
+    coverable = [False] * n
+    end = [0] * n
+    start = [0] * n
+    for i in range(n):
+        if i == 0 or a[i] < end[i - 1] + a[i]:
+            # 单元素段严格更优：从 i 重开
+            end[i], start[i] = a[i], i
+        else:
+            # 延伸更优或持平：持平也保留更早的起点，使标记覆盖全部
+            # 能取到 end[i] 的段位置
+            end[i], start[i] = end[i - 1] + a[i], start[i - 1]
+        if end[i] == m:
+            for j in range(start[i], i + 1):
+                coverable[j] = True
+
+    # --- universal ---
+    prefix = [0] * (n + 1)
+    for i, v in enumerate(a):
+        prefix[i + 1] = prefix[i] + v
+
+    has_left = [False] * n    # 存在右端 r < i 的最小段
+    has_right = [False] * n   # 存在左端 l > i 的最小段
+    seen = {prefix[0]}
+    for k in range(1, n + 1):
+        # k = r+1：若有 l 使 P[l] = P[k]-m，则存在最小段右端 r=k-1
+        if prefix[k] - m in seen:
+            r = k - 1
+            if r + 1 < n:
+                has_left[r + 1] = True
+        seen.add(prefix[k])
+    flag = False
+    for i in range(n):
+        if has_left[i]:
+            flag = True
+        has_left[i] = flag
+
+    seen = {prefix[n]}
+    for k in range(n - 1, -1, -1):
+        # k = l：若有 r+1 使 P[r+1] = P[k]+m，则存在最小段左端 l=k
+        if prefix[k] + m in seen:
+            l = k
+            if l - 1 >= 0:
+                has_right[l - 1] = True
+        seen.add(prefix[k])
+    flag = False
+    for i in range(n - 1, -1, -1):
+        if has_right[i]:
+            flag = True
+        has_right[i] = flag
+
+    if m == 0:
+        # 空段本身就是和为 0 的最小段，它不覆盖任何位置，
+        # 因此不存在「被所有最小段覆盖」的位置。
+        universal = [False] * n
+    else:
+        universal = [not has_left[i] and not has_right[i] for i in range(n)]
+    return coverable, universal
+
+
+def reconcile(prices, orders, received):
+    """按现行小时电量复算，求最少无法解释笔数与必查名单。
+
+    参数
+    ----
+    prices:   list[int]，长度 24，非负整数分/kWh
+    orders:   list[(order_id, energy[24])]，按**收款顺序**排列；
+              energy 为非负整数 Wh
+    received: list[int]，与 orders 等长、对齐，非负整数分（实收金额）
+
+    返回 ReconcileResult。
+    """
+    if len(orders) != len(received):
+        raise ValueError("订单数与实收笔数不一致")
+    results = []
+    a = []
+    baseline = 0
+    for i, ((oid, energy), cash) in enumerate(zip(orders, received)):
+        old = bill_old(prices, energy)
+        new = bill_new(prices, energy)
+        old_ok = cash == old
+        new_ok = cash == new
+        base = 0 if old_ok else 1
+        d = 0 if new_ok else 1
+        baseline += base
+        a.append(d - base)
+        results.append(
+            OrderResult(
+                pos=i,
+                order_id=oid,
+                received=cash,
+                old_bill=old,
+                new_bill=new,
+                old_explains=old_ok,
+                new_explains=new_ok,
+                base=base,
+                d=d,
+                old_diff=cash - old,
+                new_diff=cash - new,
+            )
+        )
+
+    m, (l, r) = _min_subarray(a)
+    coverable, universal = _coverage(a, m)
+
+    must_review = []
+    for i, res in enumerate(results):
+        if res.base == 1 and res.d == 1:
+            must_review.append(res.order_id)          # 两种口径都解释不了
+        elif res.base == 0 and res.d == 1:
+            # 只有旧口径能解释：若所有最小段都覆盖 i（任何最优切法都
+            # 被迫走新口径），则该单在所有最优切法下都无法解释
+            if universal[i]:
+                must_review.append(res.order_id)
+        elif res.base == 1 and res.d == 0:
+            # 只有新口径能解释：若 i 不属于任何最小段（任何最优切法都
+            # 走旧口径），则该单在所有最优切法下都无法解释
+            if not coverable[i]:
+                must_review.append(res.order_id)
+        # base=0,d=0：两种口径都能解释，永不必查
+
+    return ReconcileResult(
+        orders=results,
+        min_unexplained=baseline + m,
+        baseline_unexplained=baseline,
+        chosen_segment=(l, r),
+        must_review=must_review,
+        covered_by_some=coverable,
+        covered_by_all=universal,
     )
-    if res.status == 2:
-        return (None, 0, 1)  # LP 判不可行（与最大流结论不一致时的兜底）
-    if res.status != 0:
-        raise RuntimeError(f"LP 求解失败 (status={res.status}): {res.message}")
-
-    # 取解、取整、完整校验
-    x = res.x
-    new_rows = [row[:] for row in current]
-    for (i, h), v in plus_id.items():
-        val = x[v]
-        if val > 1e-6:
-            new_rows[i][h] += int(round(val))
-    for (i, h), v in minus_id.items():
-        val = x[v]
-        if val > 1e-6:
-            new_rows[i][h] -= int(round(val))
-
-    changes = []
-    objective = 0
-    for i in range(n):
-        if sum(new_rows[i]) != sum(current[i]):
-            raise RuntimeError("LP 解校验失败：订单总电量发生变化")
-        for h in range(HOURS):
-            nv = new_rows[i][h]
-            if not 0 <= nv <= caps[i][h]:
-                raise RuntimeError("LP 解校验失败：越界或超上限")
-            diff = nv - current[i][h]
-            if diff:
-                changes.append((i, h, current[i][h], nv))
-                objective += abs(diff)
-    for h in range(HOURS):
-        if sum(new_rows[i][h] for i in range(n)) != target[h]:
-            raise RuntimeError("LP 解校验失败：逐小时未对平")
-    changes.sort()
-    return (changes, objective, 0)

@@ -1,22 +1,35 @@
-"""Flask 应用：充电站单日账单的分时抄表更正、订单锁定与对平入仓。"""
+"""Flask 应用：新计费程序试行回查台。
+
+数据流
+------
+1. 设定当前账日 24 小时电价（分/kWh）；
+2. 上传实收流水 CSV（按收款顺序：订单号, 实收分）——失败沿用上一份；
+3. 上传现行账 CSV（订单号 + 24 小时电量 Wh）——账目更正或同日重导后，
+   保留已上传流水，用新账重新生成回查名单；
+4. /api/result 复算：流水里有、现行账找不到的订单列入缺单，等账目齐备
+   再出名单；齐备时求最少无法解释笔数、所有最优切法下都无法解释的必查
+   订单，并给出一套切法及逐单差额。
+"""
 
 import os
-import sqlite3
 import threading
 from datetime import datetime
 
 from flask import Flask, g, jsonify, render_template, request
 
+from . import db as db_mod
+from .db import get_db
 from . import sample_data
-from .db import get_db, init_db, load_all_hours, load_order_detail, load_summary
-from .solver import solve_adjustment
-from .validation import PayloadError, validate_init_payload, validate_station
+from .solver import reconcile
+from .validation import (
+    PayloadError,
+    parse_flow_csv,
+    parse_ledger_csv,
+    validate_prices,
+)
 
-# 所有写操作（初始化/更正/锁定）共用一把锁串行执行：
-# 并发提交等价于按某种顺序依次执行，锁定与更正同时到达时结果仍一致。
+# 所有写操作共用一把锁串行执行，SQLite 单写者足矣。
 WRITE_LOCK = threading.Lock()
-
-HOURS = 24
 
 
 def create_app(config=None):
@@ -26,17 +39,13 @@ def create_app(config=None):
     )
     if config:
         app.config.update(config)
-    init_db(app)
+    db_mod.init_db(app)
 
     @app.teardown_appcontext
     def close_db(_exc):
-        db = g.pop("db", None)
-        if db is not None:
-            db.close()
-
-    # ------------------------------------------------------------------
-    # 工具
-    # ------------------------------------------------------------------
+        conn = g.pop("db", None)
+        if conn is not None:
+            conn.close()
 
     def err(status, message):
         return jsonify({"error": message}), status
@@ -44,17 +53,68 @@ def create_app(config=None):
     def now_str():
         return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    def log_event(db, type_, summary):
-        db.execute(
-            "INSERT INTO events (ts, type, summary) VALUES (?, ?, ?)",
-            (now_str(), type_, summary),
-        )
+    def read_upload_text(field="file"):
+        """从 multipart 文件或 raw body 读取文本。"""
+        if field in request.files:
+            return request.files[field].read().decode("utf-8-sig")
+        raw = request.get_data()
+        if not raw:
+            return ""
+        return raw.decode("utf-8-sig")
 
-    def json_body():
-        body = request.get_json(silent=True)
-        if body is None:
-            raise PayloadError("请求体必须是 JSON")
-        return body
+    def build_result(db, prices, flow, ledger):
+        """复算核心。返回 JSON 可序列化的响应字典。"""
+        missing = [oid for oid, _cash in flow if oid not in ledger]
+        if missing:
+            return {
+                "ready": False,
+                "reason": "现行账缺少流水订单，等账目齐备再出名单",
+                "missing_orders": missing,
+                "n_flow": len(flow),
+                "n_ledger": len(ledger),
+            }
+        orders = [(oid, ledger[oid]) for oid, _cash in flow]
+        received = [cash for _oid, cash in flow]
+        res = reconcile(prices, orders, received)
+        l, r = res.chosen_segment
+        # 展示切法：段内位置标 new，段外标 old；空段时 r < l
+        per_order = []
+        for item in res.orders:
+            in_segment = l <= item.pos <= r
+            per_order.append(
+                {
+                    "pos": item.pos,
+                    "order_id": item.order_id,
+                    "received": item.received,
+                    "old_bill": item.old_bill,
+                    "new_bill": item.new_bill,
+                    "old_diff": item.old_diff,
+                    "new_diff": item.new_diff,
+                    "old_explains": item.old_explains,
+                    "new_explains": item.new_explains,
+                    "program": "new" if in_segment else "old",
+                    "explained": (
+                        item.new_explains if in_segment else item.old_explains
+                    ),
+                }
+            )
+        return {
+            "ready": True,
+            "n_orders": len(flow),
+            "min_unexplained": res.min_unexplained,
+            "baseline_unexplained": res.baseline_unexplained,
+            "segment": {
+                "left": l,
+                "right": r,
+                "empty": r < l,
+                "all_day": l == 0 and r == len(flow) - 1,
+                "left_order": flow[l][0] if r >= l else None,
+                "right_order": flow[r][0] if r >= l else None,
+            },
+            "must_review": res.must_review,
+            "n_must_review": len(res.must_review),
+            "orders": per_order,
+        }
 
     # ------------------------------------------------------------------
     # 页面
@@ -70,278 +130,143 @@ def create_app(config=None):
 
     @app.get("/api/state")
     def api_state():
-        summary = load_summary(get_db())
-        if summary is None:
-            return jsonify({"initialized": False})
-        summary["initialized"] = True
-        summary["total_wh"] = sum(o["total_wh"] for o in summary["orders"])
-        return jsonify(summary)
+        st = db_mod.load_state(get_db())
+        st["has_prices"] = st["prices"] is not None
+        st["has_flow"] = bool(st["flow"]["orders"])
+        st["has_ledger"] = bool(st["ledger_order_ids"])
+        return jsonify(st)
 
-    @app.get("/api/orders/<order_id>")
-    def api_order(order_id):
-        detail = load_order_detail(get_db(), order_id)
-        if detail is None:
-            return err(404, f"订单不存在: {order_id}")
-        return jsonify(detail)
+    @app.get("/api/result")
+    def api_result():
+        db = get_db()
+        prices = db_mod.get_prices(db)
+        flow = db_mod.load_flow(db)
+        ledger = db_mod.load_ledger(db)
+        if prices is None:
+            return err(400, "尚未设定 24 小时电价")
+        if not flow:
+            return err(400, "尚未上传实收流水 CSV")
+        if not ledger:
+            return err(400, "尚未上传现行账 CSV")
+        return jsonify(build_result(db, prices, flow, ledger))
 
     @app.get("/api/sample")
     def api_sample():
-        n = request.args.get("n", default=200, type=int) or 200
-        n = max(1, min(n, 2000))
-        return jsonify(sample_data.build_sample(n))
-
-    @app.get("/api/suggest_correction")
-    def api_suggest_correction():
-        """演示辅助：基于当前未锁定订单生成一张必然可解的扰动新表。"""
-        db = get_db()
-        summary = load_summary(db)
-        if summary is None:
-            return err(400, "尚未初始化，请先上传初始化 JSON")
-        hours_map = load_all_hours(db)
-        mutable = [
-            (o["id"], hours_map[o["id"]][0][:], hours_map[o["id"]][1][:])
-            for o in summary["orders"]
-            if not o["locked"]
-        ]
-        station = sample_data.suggest_correction(mutable)
-        # 锁定订单的贡献加回去（mutable 只含未锁定，station 目前只合计了它们）
-        locked_sums = [0] * HOURS
-        for o in summary["orders"]:
-            if o["locked"]:
-                oh = hours_map[o["id"]][0]
-                for h in range(HOURS):
-                    locked_sums[h] += oh[h]
-        station = [station[h] + locked_sums[h] for h in range(HOURS)]
-        return jsonify({"station": station})
+        n = request.args.get("n", default=24, type=int) or 24
+        n = max(2, min(n, 500))
+        prices, ledger_csv, flow_csv, truth = sample_data.build_sample(n)
+        return jsonify(
+            {
+                "prices": prices,
+                "ledger_csv": ledger_csv,
+                "flow_csv": flow_csv,
+                "truth": truth,
+            }
+        )
 
     # ------------------------------------------------------------------
-    # 初始化（整份覆盖）
+    # 电价
     # ------------------------------------------------------------------
 
-    @app.post("/api/init")
-    def api_init():
+    @app.post("/api/prices")
+    def api_prices():
+        body = request.get_json(silent=True)
+        if body is None:
+            return err(400, "请求体必须是 JSON")
         try:
-            date, station, orders = validate_init_payload(json_body())
+            prices = validate_prices(body.get("prices"))
         except PayloadError as e:
             return err(400, str(e))
         with WRITE_LOCK:
             db = get_db()
             try:
                 db.execute("BEGIN IMMEDIATE")
-                db.execute("DELETE FROM order_hours")
-                db.execute("DELETE FROM orders")
-                db.execute("DELETE FROM station_readings")
-                db.execute("DELETE FROM meta")
-                db.execute("INSERT INTO meta (k, v) VALUES ('date', ?)", (date,))
-                db.executemany(
-                    "INSERT INTO station_readings (hour, wh) VALUES (?, ?)",
-                    [(h, station[h]) for h in range(HOURS)],
-                )
-                db.executemany(
-                    "INSERT INTO orders (id, total_wh) VALUES (?, ?)",
-                    [(oid, sum(hours)) for oid, hours, _caps in orders],
-                )
-                db.executemany(
-                    "INSERT INTO order_hours (order_id, hour, wh, cap_wh)"
-                    " VALUES (?, ?, ?, ?)",
-                    [
-                        (oid, h, hours[h], caps[h])
-                        for oid, hours, caps in orders
-                        for h in range(HOURS)
-                    ],
-                )
-                log_event(
-                    db,
-                    "init",
-                    f"初始化 {date}：{len(orders)} 单，"
-                    f"总电量 {sum(station)} Wh（旧账已覆盖）",
+                db_mod.replace_prices(db, prices)
+                db_mod.log_event(db, now_str(), "prices", f"设定 24 小时电价")
+                db.execute("COMMIT")
+            except Exception as e:  # pragma: no cover - 兜底
+                db.execute("ROLLBACK")
+                return err(500, f"电价保存失败: {e}")
+        return jsonify({"ok": True, "prices": prices})
+
+    # ------------------------------------------------------------------
+    # 实收流水：换报失败沿用上一份
+    # ------------------------------------------------------------------
+
+    @app.post("/api/flow")
+    def api_flow():
+        text = read_upload_text()
+        try:
+            orders = parse_flow_csv(text)
+        except PayloadError as e:
+            # 换报失败：不动任何数据，沿用上份流水
+            db = get_db()
+            prev = db_mod.flow_version(db)
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "kept_previous": True,
+                        "error": str(e),
+                        "previous_version": prev["version"] if prev else None,
+                    }
+                ),
+                400,
+            )
+        with WRITE_LOCK:
+            db = get_db()
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                version = db_mod.replace_flow(db, orders, now_str(), "上传实收流水")
+                db_mod.log_event(
+                    db, now_str(), "flow",
+                    f"流水第 {version} 版：{len(orders)} 单（按收款顺序）",
                 )
                 db.execute("COMMIT")
-            except Exception as e:
+            except Exception as e:  # pragma: no cover - 兜底
                 db.execute("ROLLBACK")
-                return err(500, f"初始化保存失败，未改动任何数据: {e}")
-        return jsonify({"ok": True, "date": date, "orders": len(orders)})
+                return err(500, f"流水保存失败，已沿用上份: {e}")
+        return jsonify({"ok": True, "version": version, "orders": len(orders)})
 
     # ------------------------------------------------------------------
-    # 锁定 / 解锁（乐观并发：须带上所见版本）
+    # 现行账：更正/重导后保留流水，重新生成名单
     # ------------------------------------------------------------------
 
-    def set_lock(locked):
+    @app.post("/api/ledger")
+    def api_ledger():
+        text = read_upload_text()
         try:
-            body = json_body()
+            ledger = parse_ledger_csv(text)
         except PayloadError as e:
-            return err(400, str(e))
-        oid = body.get("order_id")
-        ver = body.get("version")
-        if not isinstance(oid, str) or isinstance(ver, bool) or not isinstance(ver, int):
-            return err(400, "参数应为 {order_id: 字符串, version: 整数}")
+            return (
+                jsonify({"ok": False, "kept_previous": True, "error": str(e)}),
+                400,
+            )
         with WRITE_LOCK:
             db = get_db()
-            row = db.execute(
-                "SELECT id, locked, version FROM orders WHERE id = ?", (oid,)
-            ).fetchone()
-            if row is None:
-                return err(404, f"订单不存在: {oid}")
-            if row["version"] != ver:
-                return (
-                    jsonify(
-                        {
-                            "error": "stale_version",
-                            "message": "该订单明细已变更（期间可能发生过更正），"
-                            "请重新核对后再锁定",
-                            "version": row["version"],
-                        }
-                    ),
-                    409,
-                )
-            if bool(row["locked"]) != locked:
-                try:
-                    db.execute("BEGIN IMMEDIATE")
-                    db.execute(
-                        "UPDATE orders SET locked = ? WHERE id = ?",
-                        (1 if locked else 0, oid),
-                    )
-                    log_event(db, "lock" if locked else "unlock",
-                              f"{'锁定' if locked else '解锁'}订单 {oid}")
-                    db.execute("COMMIT")
-                except Exception as e:
-                    db.execute("ROLLBACK")
-                    return err(500, f"保存失败: {e}")
-        return jsonify({"ok": True, "id": oid, "locked": locked, "version": ver})
-
-    @app.post("/api/lock")
-    def api_lock():
-        return set_lock(True)
-
-    @app.post("/api/unlock")
-    def api_unlock():
-        return set_lock(False)
-
-    # ------------------------------------------------------------------
-    # 站表更正：试算（apply=false）或入仓（apply=true）
-    # ------------------------------------------------------------------
-
-    @app.post("/api/correct")
-    def api_correct():
-        try:
-            body = json_body()
-            station_new = validate_station(body.get("station"))
-        except PayloadError as e:
-            return err(400, str(e))
-        apply = bool(body.get("apply"))
-
-        with WRITE_LOCK:
-            db = get_db()
-            summary = load_summary(db)
-            if summary is None:
-                return err(400, "尚未初始化，请先上传初始化 JSON")
-            hours_map = load_all_hours(db)
-
-            total_all = sum(o["total_wh"] for o in summary["orders"])
-            total_new = sum(station_new)
-            if total_new != total_all:
-                return jsonify(
-                    {
-                        "feasible": False,
-                        "applied": False,
-                        "reason": f"新站表总电量 {total_new} Wh 与全部订单总电量 "
-                        f"{total_all} Wh 不一致，无法对平；已沿用旧账",
-                    }
-                )
-
-            locked_sums = [0] * HOURS
-            un_ids, un_hours, un_caps = [], [], []
-            for o in summary["orders"]:
-                hours, caps = hours_map[o["id"]]
-                if o["locked"]:
-                    for h in range(HOURS):
-                        locked_sums[h] += hours[h]
-                else:
-                    un_ids.append(o["id"])
-                    un_hours.append(hours)
-                    un_caps.append(caps)
-
-            residual = [station_new[h] - locked_sums[h] for h in range(HOURS)]
-            for h in range(HOURS):
-                if residual[h] < 0:
-                    return jsonify(
-                        {
-                            "feasible": False,
-                            "applied": False,
-                            "reason": f"第 {h} 时新表抄表量 {station_new[h]} Wh 小于"
-                            f"已锁定订单合计 {locked_sums[h]} Wh，无法对平；已沿用旧账",
-                        }
-                    )
-
             try:
-                changes, objective, shortfall = solve_adjustment(
-                    un_hours, un_caps, residual
+                db.execute("BEGIN IMMEDIATE")
+                db_mod.replace_ledger(db, ledger)
+                db_mod.log_event(
+                    db, now_str(), "ledger",
+                    f"现行账重新生成/重导：{len(ledger)} 单，已保留流水",
                 )
-            except RuntimeError as e:
-                return err(500, f"求解失败，已沿用旧账: {e}")
-
-            if changes is None:
-                return jsonify(
-                    {
-                        "feasible": False,
-                        "applied": False,
-                        "reason": "受可充上限与锁定订单约束，逐小时对平存在"
-                        f" {shortfall} Wh 缺口，无解；已沿用旧账",
-                    }
-                )
-
-            change_list = [
-                {
-                    "order_id": un_ids[i],
-                    "hour": h,
-                    "old": old,
-                    "new": new,
-                }
-                for (i, h, old, new) in changes
-            ]
-            changed_ids = sorted({c["order_id"] for c in change_list})
-            result = {
-                "feasible": True,
-                "applied": False,
-                "objective": objective,
-                "changed_orders": len(changed_ids),
-                "changes": change_list,
-                "station": station_new,
+                db.execute("COMMIT")
+            except Exception as e:  # pragma: no cover - 兜底
+                db.execute("ROLLBACK")
+                return err(500, f"现行账保存失败，已沿用上份: {e}")
+            prices = db_mod.get_prices(db)
+            flow = db_mod.load_flow(db)
+            regenerated = None
+            if prices is not None and flow:
+                regenerated = build_result(db, prices, flow, ledger)
+        return jsonify(
+            {
+                "ok": True,
+                "orders": len(ledger),
+                "regenerated": regenerated,
             }
-
-            if apply:
-                try:
-                    db.execute("BEGIN IMMEDIATE")
-                    db.executemany(
-                        "UPDATE station_readings SET wh = ? WHERE hour = ?",
-                        [(station_new[h], h) for h in range(HOURS)],
-                    )
-                    db.executemany(
-                        "UPDATE order_hours SET wh = ?"
-                        " WHERE order_id = ? AND hour = ?",
-                        [
-                            (c["new"], c["order_id"], c["hour"])
-                            for c in change_list
-                        ],
-                    )
-                    db.executemany(
-                        "UPDATE orders SET version = version + 1 WHERE id = ?",
-                        [(oid,) for oid in changed_ids],
-                    )
-                    log_event(
-                        db,
-                        "correct",
-                        f"站表更正入仓：调整 {len(changed_ids)} 单、"
-                        f"{len(change_list)} 个小时格子，"
-                        f"总改动量 {objective} Wh",
-                    )
-                    db.execute("COMMIT")
-                except Exception as e:
-                    db.execute("ROLLBACK")
-                    return err(500, f"保存失败，已沿用旧账: {e}")
-                result["applied"] = True
-
-        return jsonify(result)
+        )
 
     return app
 

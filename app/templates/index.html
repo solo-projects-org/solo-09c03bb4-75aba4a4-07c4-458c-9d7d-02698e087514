@@ -3,94 +3,74 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>充电站日账单更正台</title>
+  <title>充电站新计费回查台</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
 <body>
 <header>
-  <h1>充电站日账单更正台</h1>
-  <p class="sub">单站单日 · 分时抄表更正 · 最小改动对平 · 订单锁定 · SQLite 入账</p>
+  <h1>充电站新计费试行回查台</h1>
+  <p class="sub">单站单日 · 旧程序逐小时舍入 vs 新程序先合计再舍入 · 连续段切分 · 最少无法解释笔数</p>
 </header>
 
 <main>
-  <section class="card" id="sec-init">
-    <h2>1. 上传初始化 JSON</h2>
-    <p class="hint">
-      格式：<code>{"date":"YYYY-MM-DD","station":[24小时抄表量],
-      "orders":[{"id":"单号","hours":[24小时用电量],"cap":[24小时可充上限]}]}</code>，
-      均为非负整数 Wh；各小时订单合计须与站表一致。
-      <button id="btn-fill-sample" type="button">填入样例</button>
-      <span class="hint" id="sample-note"></span>
-    </p>
-    <textarea id="init-json" rows="10" spellcheck="false"
-      placeholder="点击「填入样例」自动生成一份 200 单的示例，或粘贴自己的 JSON"></textarea>
+  <section class="card">
+    <h2>1. 24 小时电价 <span id="tag-prices" class="tag"></span></h2>
+    <p class="hint">非负整数，单位 分/kWh，按时段 0~23 排列（JSON 数组或逗号分隔，恰好 24 个）。</p>
     <div class="row">
-      <button id="btn-init" type="button" class="primary">上传初始化</button>
-      <span id="init-msg" class="msg"></span>
+      <input id="prices-input" type="text" class="grow" spellcheck="false"
+        placeholder='例如 [61, 59, 55, …] 共 24 个数'>
+      <button id="btn-prices" type="button" class="primary">设定电价</button>
     </div>
+    <div id="prices-msg" class="msg"></div>
   </section>
 
-  <section class="card" id="sec-state">
-    <h2>2. 当前站表 <span id="state-date" class="tag"></span></h2>
-    <div id="state-empty" class="hint">尚未初始化。</div>
-    <div id="state-body" hidden>
-      <div class="scroll-x">
-        <table class="grid" id="station-table">
-          <thead><tr id="station-head"></tr></thead>
-          <tbody>
-            <tr id="station-row"></tr>
-            <tr id="hoursum-row"></tr>
-          </tbody>
-        </table>
-      </div>
-      <p class="hint">
-        全站总电量 <b id="total-wh"></b> Wh；
-        <span id="balance-state"></span>
-      </p>
-    </div>
-  </section>
-
-  <section class="card" id="sec-correct">
-    <h2>3. 整份更正站表</h2>
+  <section class="card">
+    <h2>2. 实收流水 CSV <span id="tag-flow" class="tag"></span></h2>
     <p class="hint">
-      输入更正后的 24 小时抄表量（JSON 数组或逗号分隔，非负整数 Wh）。
-      系统以当前明细为基准，求各单各小时改动量绝对值之和最小的方案；
-      已锁定订单保持原明细。新表与调整明细在同一事务生效，无解或保存失败则沿用旧账。
+      表头 <code>order_id,received</code>，每单一行，按收款顺序排列；
+      received 为非负整数分。换报失败（格式错误等）自动沿用上一份。
     </p>
     <div class="row">
-      <input id="new-station" type="text" class="grow" spellcheck="false"
-        placeholder='例如 [12000, 13500, …] 共 24 个数'>
-      <button id="btn-suggest" type="button">填入扰动建议</button>
+      <input id="flow-file" type="file" accept=".csv,text/csv">
+      <button id="btn-flow" type="button" class="primary">上传流水</button>
     </div>
+    <div id="flow-msg" class="msg"></div>
+  </section>
+
+  <section class="card">
+    <h2>3. 现行账 CSV <span id="tag-ledger" class="tag"></span></h2>
+    <p class="hint">
+      宽表 <code>order_id,e0,e1,…,e23</code>（24 小时用电量，非负整数 Wh），
+      或窄表 <code>order_id,energy</code>（24 个数用 ; 或 | 分隔）。
+      账目更正或同日重导后重新上传即可，流水保留，名单自动重新生成。
+    </p>
     <div class="row">
-      <button id="btn-preview" type="button">试算调整</button>
-      <button id="btn-apply" type="button" class="primary">确认更正入仓</button>
-      <span id="correct-msg" class="msg"></span>
+      <input id="ledger-file" type="file" accept=".csv,text/csv">
+      <button id="btn-ledger" type="button" class="primary">上传现行账</button>
     </div>
-    <div id="correct-result"></div>
+    <div id="ledger-msg" class="msg"></div>
   </section>
 
-  <section class="card" id="sec-orders">
-    <h2>4. 订单（<span id="order-count">0</span>）</h2>
-    <p class="hint">锁定前请核对明细；若明细在查看后发生变化，系统会要求重新核对。</p>
-    <div class="scroll-x">
-      <table class="grid" id="orders-table">
-        <thead>
-          <tr><th>订单号</th><th>总电量 (Wh)</th><th>状态</th><th>版本</th><th>操作</th></tr>
-        </thead>
-        <tbody id="orders-body"></tbody>
-      </table>
+  <section class="card">
+    <h2>4. 复算回查名单</h2>
+    <div class="row">
+      <button id="btn-run" type="button" class="primary">开始复算</button>
+      <button id="btn-sample" type="button">填入演示样例</button>
+      <button id="btn-sample-upload" type="button">一键上传样例三件套</button>
+      <span id="run-msg" class="msg"></span>
     </div>
+    <div id="result"></div>
   </section>
 
-  <section class="card" id="sec-events">
+  <section class="card">
     <h2>5. 操作日志</h2>
     <ul id="events-list" class="events"></ul>
   </section>
 </main>
 
 <footer>
-  <p>更正与锁定共享同一写锁串行提交；全部写操作单事务完成，失败自动回滚沿用旧账。</p>
+  <p>新程序只可能用于按收款顺序的一个连续段（允许整日启用 / 整日未启用）；
+  段内走新口径、段外走旧口径，求无法解释笔数最少的切法。</p>
 </footer>
 
 <script src="{{ url_for('static', filename='app.js') }}"></script>

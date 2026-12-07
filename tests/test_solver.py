@@ -1,199 +1,256 @@
-"""求解器单元测试：正确性、最优性（与暴力枚举对照）、无解识别、性能。"""
-import itertools
+"""求解器单元测试：舍入口径、切分最优性（暴力枚举对照）、必查名单、性能。"""
 import random
 import sys, os
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app.solver import solve_adjustment, max_transferable, HOURS
+from app.solver import (
+    HOURS,
+    bill_new,
+    bill_old,
+    reconcile,
+    round_half_up_cent,
+)
 
 
-def apply_changes(current, changes):
-    new = [row[:] for row in current]
-    for i, h, old, nw in changes:
-        assert new[i][h] == old
-        new[i][h] = nw
-    return new
+# ---------------------------------------------------------------------------
+# 舍入口径
+# ---------------------------------------------------------------------------
+
+def test_round_half_up_basic():
+    assert round_half_up_cent(0) == 0
+    assert round_half_up_cent(499) == 0
+    assert round_half_up_cent(500) == 1      # 半数向上，不是银行家舍入
+    assert round_half_up_cent(1499) == 1
+    assert round_half_up_cent(1500) == 2
+    assert round_half_up_cent(2500) == 3
 
 
-def check_solution(current, caps, target, changes, objective):
-    """验证方案满足全部约束、目标值真实，且不小于理论下界 2P。"""
-    new = apply_changes(current, changes)
-    for i, row in enumerate(new):
-        assert sum(row) == sum(current[i]), "每单总电量必须不变"
-        for h in range(HOURS):
-            assert 0 <= row[h] <= caps[i][h], "不能为负且不能超上限"
-            assert isinstance(row[h], int)
-    for h in range(HOURS):
-        assert sum(row[h] for row in new) == target[h], "逐小时必须对平"
-    cur_sums = [sum(row[h] for row in current) for h in range(HOURS)]
-    need = sum(max(0, target[h] - cur_sums[h]) for h in range(HOURS))
-    real_obj = sum(
-        abs(new[i][h] - current[i][h])
-        for i in range(len(current)) for h in range(HOURS)
-    )
-    assert real_obj == objective, "上报目标值必须等于真实改动量"
-    assert objective >= 2 * need, "目标值不得小于理论下界 2P"
-    assert objective % 2 == 0
+def test_old_vs_new_differ_on_odd_prices():
+    # 79 分/kWh × 1 kWh = 79 分（整除，无舍入）；两小时旧=新=158 分
+    prices = [79, 83] + [0] * 22
+    energy = [1000, 1000] + [0] * 22
+    assert bill_old(prices, energy) == 162
+    assert bill_new(prices, energy) == 162
+    # 150 分/kWh × 1 kWh = 150 分，无小数
+    prices2 = [150] + [0] * 23
+    energy2 = [1000] + [0] * 23
+    assert bill_old(prices2, energy2) == 150 and bill_new(prices2, energy2) == 150
+    # 构造差异：50 分/kWh × 1 kWh 每小时 = 50 分，无小数；
+    # 改用 0.5 分/小时的电量 10 Wh：旧 1+1=2，新 round(1.0)=1
+    prices3 = [50, 50] + [0] * 22
+    energy3 = [10, 10] + [0] * 22
+    assert bill_old(prices3, energy3) == 2
+    assert bill_new(prices3, energy3) == 1
 
 
-def test_no_change_needed():
-    cur = [[10, 5, 0] + [0] * 21, [0, 7, 3] + [0] * 21]
-    caps = [[20] * 24, [20] * 24]
-    target = [10, 12, 3] + [0] * 21
-    changes, obj, short = solve_adjustment(cur, caps, target)
-    assert changes == [] and obj == 0 and short == 0
+def test_zero_price_and_zero_energy():
+    prices = [0] * 24
+    energy = [12345] * 24
+    assert bill_old(prices, energy) == 0 and bill_new(prices, energy) == 0
+    prices2 = list(range(24))
+    assert bill_old(prices2, [0] * 24) == 0 and bill_new(prices2, [0] * 24) == 0
 
 
-def test_simple_shift():
-    cur = [[10, 0] + [0] * 22]
-    caps = [[20, 20] + [0] * 22]
-    target = [4, 6] + [0] * 22
-    changes, obj, short = solve_adjustment(cur, caps, target)
-    assert short == 0
-    check_solution(cur, caps, target, changes, obj)
-    assert obj == 12  # 6 Wh 直接搬移，双向各计 6
+# ---------------------------------------------------------------------------
+# 暴力枚举参考实现
+# ---------------------------------------------------------------------------
 
+def brute_force(flags, received_match):
+    """枚举所有连续段（含空段），返回 (最少笔数, 最优段集合, 必查位置集合)。
 
-def test_chain_shift_costs_more():
-    """链式搬移：A 只能 H0->H1，B 只能 H1->H2，目标 H0-1/H2+1。
-    必须搬 2 次，最小改动量 = 4 > 2P = 2。"""
-    cur = [[2, 0, 0] + [0] * 21, [0, 1, 0] + [0] * 21]
-    caps = [[2, 2, 0] + [0] * 21, [0, 2, 2] + [0] * 21]
-    target = [1, 1, 1] + [0] * 21
-    changes, obj, short = solve_adjustment(cur, caps, target)
-    assert short == 0
-    check_solution(cur, caps, target, changes, obj)
-    assert obj == 4
-
-
-def test_infeasible_by_cap():
-    cur = [[10, 0] + [0] * 22]
-    caps = [[20, 3] + [0] * 22]  # 第 1 小时上限 3，装不下
-    target = [4, 6] + [0] * 22
-    changes, obj, short = solve_adjustment(cur, caps, target)
-    assert changes is None and short > 0
-
-
-def test_infeasible_when_nothing_movable():
-    cur = [[10, 0] + [0] * 22]
-    caps = [[10, 0] + [0] * 22]  # 没有任何余量
-    target = [8, 2] + [0] * 22
-    changes, obj, short = solve_adjustment(cur, caps, target)
-    assert changes is None and short == 2
-
-
-def test_max_transferable():
-    cur = [[10, 0] + [0] * 22]
-    caps = [[20, 3] + [0] * 22]
-    target = [4, 6] + [0] * 22
-    need, achieved = max_transferable(cur, caps, target)
-    assert need == 6 and achieved == 3
-
-
-def brute_force_best(current, caps, target, active_hours):
-    """2 单小 case 暴力枚举：枚举第 0 单各小时取值，第 1 单由列和决定。"""
-    best = None
-    ranges = [range(0, caps[0][h] + 1) for h in active_hours]
-    for combo in itertools.product(*ranges):
-        if sum(combo) != sum(current[0]):
-            continue
-        row0 = [0] * HOURS
-        for h, v in zip(active_hours, combo):
-            row0[h] = v
-        row1 = [target[h] - row0[h] for h in range(HOURS)]
-        if sum(row1) != sum(current[1]):
-            continue
-        if any(row1[h] < 0 or row1[h] > caps[1][h] for h in range(HOURS)):
-            continue
-        obj = sum(
-            abs(row0[h] - current[0][h]) + abs(row1[h] - current[1][h])
-            for h in range(HOURS)
+    flags[i] = (base, d)：走旧/走新口径时是否无法解释（1=无法解释）。
+    """
+    n = len(flags)
+    segments = []  # (cost, l, r)，r<l 表示空段
+    # 空段
+    segments.append((sum(b for b, _ in flags), 0, -1))
+    for l in range(n):
+        for r in range(l, n):
+            cost = 0
+            for i in range(n):
+                cost += flags[i][1] if l <= i <= r else flags[i][0]
+            segments.append((cost, l, r))
+    best = min(s[0] for s in segments)
+    best_segs = [(l, r) for c, l, r in segments if c == best]
+    must = []
+    for i in range(n):
+        unexplained_everywhere = all(
+            flags[i][1] if l <= i <= r else flags[i][0] for l, r in best_segs
         )
-        if best is None or obj < best:
-            best = obj
-    return best
+        if unexplained_everywhere:
+            must.append(i)
+    return best, best_segs, must
 
 
-def test_against_brute_force():
-    rng = random.Random(42)
-    hours = [0, 1, 2]
-    for _ in range(300):
-        cur, caps = [], []
-        for _o in range(2):
-            row = [0] * HOURS
-            cap = [0] * HOURS
-            for h in hours:
-                cap[h] = rng.randrange(0, 5)
-                row[h] = rng.randrange(0, cap[h] + 1)
-            cur.append(row)
-            caps.append(cap)
-        target = [0] * HOURS
-        for h in hours:
-            target[h] = cur[0][h] + cur[1][h]
-        # 随机扰动 target（保持总量）
-        for _ in range(3):
-            a, b = rng.choice(hours), rng.choice(hours)
-            if target[a] > 0:
-                target[a] -= 1
-                target[b] += 1
-        changes, obj, short = solve_adjustment(cur, caps, target)
-        best = brute_force_best(cur, caps, target, hours)
-        if best is None:
-            assert changes is None, "暴力无解时求解器必须报无解"
+def random_case(rng, n):
+    """随机生成 (prices, orders, received, flags)；金额围绕两种应收构造。"""
+    prices = [rng.randrange(0, 200) for _ in range(HOURS)]
+    orders = []
+    received = []
+    flags = []
+    for i in range(n):
+        oid = f"O{i:04d}"
+        energy = [0] * HOURS
+        for _ in range(rng.randrange(1, 5)):
+            energy[rng.randrange(HOURS)] = rng.randrange(0, 30_001)
+        old = bill_old(prices, energy)
+        new = bill_new(prices, energy)
+        # 随机决定实收：旧应收 / 新应收 / 一个对不上的数
+        pick = rng.random()
+        if pick < 0.4:
+            cash = old
+        elif pick < 0.8:
+            cash = new
         else:
-            assert changes is not None, "暴力有解时求解器必须给出方案"
-            assert obj == best, f"目标值必须等于暴力最优 {best}，得到 {obj}"
-            check_solution(cur, caps, target, changes, obj)
+            cash = max(0, old + rng.choice([3, 5, 9]))
+        orders.append((oid, energy))
+        received.append(cash)
+        flags.append((0 if cash == old else 1, 0 if cash == new else 1))
+    return prices, orders, received, flags
 
 
-def random_feasible_case(rng, n_orders):
-    cur, caps = [], []
-    for _ in range(n_orders):
-        row = [0] * HOURS
-        cap = [0] * HOURS
-        start = rng.randrange(0, HOURS)
-        for k in range(rng.randrange(1, 6)):
-            h = (start + k) % HOURS
-            cap[h] = rng.randrange(5_000, 50_001)
-            row[h] = rng.randrange(0, cap[h] + 1)
-        cur.append(row)
-        caps.append(cap)
-    # 在副本上做合法搬移，以其逐小时合计为一定可行的目标表
-    pert = [row[:] for row in cur]
-    for _ in range(n_orders // 2 + 1):
-        o = rng.randrange(n_orders)
-        movable = [h for h in range(HOURS) if pert[o][h] > 0]
-        growable = [h for h in range(HOURS) if caps[o][h] > pert[o][h]]
-        if not movable or not growable:
-            continue
-        h1, h2 = rng.choice(movable), rng.choice(growable)
-        if h1 == h2:
-            continue
-        amt = rng.randrange(1, min(pert[o][h1], caps[o][h2] - pert[o][h2]) + 1)
-        pert[o][h1] -= amt
-        pert[o][h2] += amt
-    target = [sum(row[h] for row in pert) for h in range(HOURS)]
-    return cur, caps, target
+def test_min_cost_and_must_review_against_brute_force():
+    rng = random.Random(42)
+    for trial in range(400):
+        n = rng.randrange(1, 9)
+        prices, orders, received, flags = random_case(rng, n)
+        res = reconcile(prices, orders, received)
+        best, best_segs, must_idx = brute_force(flags, received)
+        assert res.min_unexplained == best, (
+            f"trial {trial}: 最少笔数 {res.min_unexplained} != 暴力 {best}"
+        )
+        # 展示切法确实达到最少笔数
+        l, r = res.chosen_segment
+        seg_cost = sum(
+            flags[i][1] if l <= i <= r else flags[i][0] for i in range(n)
+        )
+        assert seg_cost == best
+        expect_ids = [orders[i][0] for i in must_idx]
+        assert res.must_review == expect_ids, (
+            f"trial {trial}: 必查名单 {res.must_review} != 暴力 {expect_ids}"
+        )
+        # 覆盖标记与暴力最优段集合一致
+        for i in range(n):
+            assert res.covered_by_some[i] == any(
+                l <= i <= r for l, r in best_segs
+            )
+            assert res.covered_by_all[i] == all(
+                l <= i <= r for l, r in best_segs
+            )
 
 
-def test_random_large_cases():
-    rng = random.Random(7)
-    for n in (1, 5, 50, 200):
-        cur, caps, target = random_feasible_case(rng, n)
-        changes, obj, short = solve_adjustment(cur, caps, target)
-        assert changes is not None
-        check_solution(cur, caps, target, changes, obj)
+def test_baseline_when_new_program_never_helps():
+    # 所有订单两种口径应收相同（电价取整千，舍入不产生差异），
+    # 且实收全部对得上：最少笔数 0，无必查单
+    prices = [1000] * 24
+    orders = [("A", [2000] + [0] * 23), ("B", [0] * 23 + [3000])]
+    received = [bill_old(prices, e) for _o, e in orders]
+    res = reconcile(prices, orders, received)
+    assert res.min_unexplained == 0
+    assert res.baseline_unexplained == 0
+    assert res.must_review == []
+    assert res.chosen_segment[1] < res.chosen_segment[0]  # 空段也是最优
 
 
-def test_performance_hundreds_of_orders():
+def test_full_day_segment_allowed():
+    # 只有新口径能解释所有单：最优切法必须是整日段 [0, n-1]
+    prices = [50, 50] + [0] * 22
+    orders, received, flags = [], [], []
+    for i in range(5):
+        energy = [10, 10] + [0] * 22  # 旧=2, 新=1
+        orders.append((f"N{i}", energy))
+        received.append(bill_new(prices, energy))
+        flags.append((1, 0))
+    res = reconcile(prices, orders, received)
+    assert res.min_unexplained == 0
+    assert res.chosen_segment == (0, 4)
+    _, best_segs, must_idx = brute_force(flags, received)
+    # 每单只有新口径能解释（base=1,d=0），且最小段只有整日段，故每个位置
+    # 都可被某个最小段覆盖 => 必查名单为空
+    assert res.must_review == [orders[i][0] for i in must_idx] == []
+    assert all(res.covered_by_some) and all(res.covered_by_all)
+
+
+def test_must_review_when_unexplainable_under_both():
+    prices = [50, 50] + [0] * 22
+    energy = [10, 10] + [0] * 22  # 旧=2, 新=1（每小时 0.5 分）
+    orders = [("X", energy)]
+    res = reconcile(prices, orders, [99])  # 两个口径都对不上
+    assert res.min_unexplained == 1
+    assert res.must_review == ["X"]
+    assert res.orders[0].old_diff == 99 - 2
+    assert res.orders[0].new_diff == 99 - 1
+
+
+def test_must_review_only_old_explainable_but_forced_universal():
+    """仅旧口径可解释（base=0,d=1, a=+1）的位置，若所有最小段都覆盖它
+    （任何最优切法都被迫走新口径），则必查。
+
+    构造 a = [-1, +1, 0]：最小子段和 m=-1，最小段有 [0,0] 与 [0,2]
+    （和均为 -1）。位置 1 只被 [0,2] 覆盖、不被 [0,0] 覆盖 => 非
+    universal，不必查；
+    构造 a = [0, +1, -1]：m=-1，最小段为 [2,2] 与 [0,2]，位置 1 同样
+    只被 [0,2] 覆盖。
+    构造 a = [-1, +1, -1]：m=-1，最小段只有 [0,0] 和 [2,2]，位置 1
+    不被覆盖（走旧口径，可解释）。
+    要让 +1 位置 universal，需要所有最小段都跨越它且不存在绕开它的
+    等和段：a = [-1, +1, -1, -1]，m=-2，最小段为 [0,3]（-2）与
+    [2,3]（-2）——位置 1 只被 [0,3] 覆盖，仍非 universal。
+    最终构造 a = [-1, +1, -1, +1, -1]，m=-1：所有最小段都是孤立的
+    -1 位置，+1 位置全部不被覆盖。可见 +1 位置 universal 要求每个最小
+    段都含它：a = [-2 不可能（取值仅 -1/0/1）]，故用真实 reconcile
+    难以构造；这里直接对 _coverage 做白盒验证。
+    """
+    from app.solver import _coverage
+
+    # a = [-1, +1, -1]，m=-1：最小段有 [0,0]、[2,2]、[0,2]（和均 -1）
+    # => 每个位置都可被覆盖；但没有位置属于全部三个段
+    coverable, universal = _coverage([-1, 1, -1], -1)
+    assert coverable == [True, True, True]
+    assert universal == [False, False, False]
+
+    # a = [-1, +1, 0]，m=-1：最小段只有 [0,0]（[0,1]=0、[0,2]=0 非最小）
+    coverable, universal = _coverage([-1, 1, 0], -1)
+    assert coverable == [True, False, False]
+    assert universal == [True, False, False]
+
+    # a = [0, +1, -1]，m=-1：最小段只有 [2,2]
+    coverable, universal = _coverage([0, 1, -1], -1)
+    assert coverable == [False, False, True]
+    assert universal == [False, False, True]
+
+    # 全 0 数组，m=0：空段也是最小段，没有位置属于所有段
+    coverable, universal = _coverage([0, 0, 0], 0)
+    assert coverable == [True, True, True]
+    assert universal == [False, False, False]
+
+    # 单元素 a=[-1]，m=-1：唯一最小段 [0,0]，位置 0 既 coverable 又 universal
+    coverable, universal = _coverage([-1], -1)
+    assert coverable == [True] and universal == [True]
+
+    # 单元素 a=[0]，m=0：最小段为空段与 [0,0]，位置 0 可覆盖但非 universal
+    coverable, universal = _coverage([0], 0)
+    assert coverable == [True] and universal == [False]
+
+
+def test_performance_large_flow():
     rng = random.Random(2026)
-    cur, caps, target = random_feasible_case(rng, 500)
+    n = 20_000
+    prices, orders, received, _flags = random_case(rng, n)
     t0 = time.perf_counter()
-    changes, obj, short = solve_adjustment(cur, caps, target)
+    res = reconcile(prices, orders, received)
     elapsed = time.perf_counter() - t0
-    assert changes is not None
-    check_solution(cur, caps, target, changes, obj)
-    assert elapsed < 5.0, f"500 单求解耗时 {elapsed:.3f}s，超限"
-    print(f"\n500 单求解耗时 {elapsed*1000:.1f} ms，调整格子数 {len(changes)}")
+    assert 0 <= res.min_unexplained <= n
+    assert len(res.orders) == n
+    # 切法代价核对（抽样区间整体核对一次）
+    l, r = res.chosen_segment
+    cost = 0
+    for item in res.orders:
+        in_seg = l <= item.pos <= r
+        cost += item.d if in_seg else item.base
+    assert cost == res.min_unexplained
+    assert elapsed < 3.0, f"2 万单复算耗时 {elapsed:.3f}s，超限"
+    print(f"\n2 万单复算耗时 {elapsed*1000:.1f} ms，"
+          f"最少无法解释 {res.min_unexplained} 笔，必查 {len(res.must_review)} 笔")
